@@ -1,97 +1,163 @@
 import pandas as pd
 import pickle
 from pathlib import Path
+
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.naive_bayes import MultinomialNB
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.multiclass import OneVsRestClassifier
+from sklearn.metrics import accuracy_score
 
-# Đọc dữ liệu đã qua tiền xử lý
-train = pd.read_csv("data/processed/Train.csv")
-dev = pd.read_csv("data/processed/Dev.csv")
-test = pd.read_csv("data/processed/Test.csv")
+from label_utils import SENTIMENTS, encode_labels
+from preprocessing import clean_text
+from evaluate import evaluate_model, save_predictions
 
-# Khởi tạo TF-IDF Vectorizer
-tfidf = TfidfVectorizer(
-    lowercase=True,
-    ngram_range=(1, 2),
-    sublinear_tf=True,
-    max_features=10000  # Giữ lại 10.000 từ vựng quan trọng nhất để chạy nhanh và nhẹ
-)
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_DIR = BASE_DIR / "saved_models"
 
-# Chuyển đổi text sang ma trận đặc trưng
-X_train = tfidf.fit_transform(train["comment"].astype(str))
-X_dev = tfidf.transform(dev["comment"].astype(str))
-X_test = tfidf.transform(test["comment"].astype(str))
+MODEL_DIR.mkdir(exist_ok=True)
 
-# In kích thước ma trận
-print("Kích thước ma trận TF-IDF:")
-print(f"Train: {X_train.shape}, Dev: {X_dev.shape}, Test: {X_test.shape}")
+# 1. Hàm dự đoán bình luận mới
+def predict_review(text, model, tfidf):
 
+    text = clean_text(text)
 
-# =====================================================================
-# === HUẤN LUYỆN VÀ ĐÁNH GIÁ NAIVE BAYES ===
-# =====================================================================
+    if not text:
+        text = "unk"
 
-# 1. Lấy cột nhãn cảm xúc y (Negative, Neutral, Positive) từ file đã tiền xử lý
-y_train = train["sentiment"]
-y_dev = dev["sentiment"]
-y_test = test["sentiment"]
+    text_vector = tfidf.transform([text])
 
-# 2. Khởi tạo mô hình Multinomial Naive Bayes và huấn luyện trên X_train, y_train
-print("\n--- Đang huấn luyện Naive Bayes ---")
-model = MultinomialNB(alpha=0.5)
-model.fit(X_train, y_train)
+    probabilities = model.predict_proba(
+        text_vector
+    )[0]
 
-# 3. Đánh giá thử trên tập Dev (Validation)
-y_dev_pred = model.predict(X_dev)
-print(f"Độ chính xác trên tập DEV: {accuracy_score(y_dev, y_dev_pred) * 100:.2f}%")
-
-# 4. Dự đoán và đánh giá toàn diện trên tập TEST
-y_test_pred = model.predict(X_test)
-
-print("\n==============================================")
-print("===== KẾT QUẢ ĐÁNH GIÁ TRÊN TẬP TEST =====")
-print("==============================================")
-print(f"Độ chính xác (Accuracy): {accuracy_score(y_test, y_test_pred) * 100:.2f}%")
-
-print("\nBáo cáo chi tiết (Precision, Recall, F1-score theo từng nhãn):")
-print(classification_report(y_test, y_test_pred, digits=4))
-
-print("Ma trận nhầm lẫn (Confusion Matrix):")
-labels = ["Negative", "Neutral", "Positive"]
-cm = confusion_matrix(y_test, y_test_pred, labels=labels)
-print(pd.DataFrame(cm, index=[f"Thực tế_{l}" for l in labels], columns=[f"Dự đoán_{l}" for l in labels]))
+    return {
+        name: float(probabilities[i])
+        for i, name in enumerate(SENTIMENTS)
+    }
 
 
-# =====================================================================
-# === LƯU MÔ HÌNH VÀ TF-IDF VECTORIZER RA FILE ===
-# =====================================================================
-saved_dir = Path("saved_models")
-saved_dir.mkdir(parents=True, exist_ok=True)
+def main():
 
-with open(saved_dir / "naive_bayes_model.pkl", "wb") as f:
-    pickle.dump(model, f)
+    # 2. Đọc dữ liệu
+    train = pd.read_csv(
+        BASE_DIR / "data/processed/Train.csv"
+    )
 
-with open(saved_dir / "tfidf_vectorizer.pkl", "wb") as f:
-    pickle.dump(tfidf, f)
+    dev = pd.read_csv(
+        BASE_DIR / "data/processed/Dev.csv"
+    )
 
-print(f"\nĐã lưu model và tfidf tại thư mục: {saved_dir.resolve()}")
+    test = pd.read_csv(
+        BASE_DIR / "data/processed/Test.csv"
+    )
+
+    # 3. Khởi tạo TF-IDF
+    tfidf = TfidfVectorizer(
+        lowercase=True,
+        ngram_range=(1, 2),
+        sublinear_tf=True,
+        max_features=10000
+    )
+
+    # Chỉ fit trên tập Train
+    X_train = tfidf.fit_transform(
+        train["comment"].astype(str)
+    )
+
+    X_dev = tfidf.transform(
+        dev["comment"].astype(str)
+    )
+
+    X_test = tfidf.transform(
+        test["comment"].astype(str)
+    )
+
+    print("Train:", X_train.shape)
+    print("Dev:", X_dev.shape)
+    print("Test:", X_test.shape)
+
+    # 4. Mã hóa nhãn cảm xúc
+    y_train = encode_labels(train["label"])
+    y_dev = encode_labels(dev["label"])
+    y_test = encode_labels(test["label"])
+
+    # 5. Huấn luyện mô hình
+    model = OneVsRestClassifier(
+        MultinomialNB(alpha=0.5)
+    )
+
+    print("\nĐang huấn luyện Naive Bayes...")
+
+    model.fit(X_train, y_train)
+
+    # 6. Đánh giá trên Dev
+    dev_probs = model.predict_proba(X_dev)
+
+    dev_predictions = (
+        dev_probs >= 0.5
+    ).astype(int)
+
+    print(
+        "DEV Accuracy:",
+        accuracy_score(y_dev, dev_predictions)
+    )
+
+    # 7. Đánh giá trên Test
+    test_probs = model.predict_proba(X_test)
+
+    test_predictions = (
+        test_probs >= 0.5
+    ).astype(int)
+
+    evaluate_model(
+        "Naive_Bayes",
+        y_test,
+        test_predictions
+    )
+
+    save_predictions(
+        "Naive_Bayes",
+        test["comment"].tolist(),
+        y_test,
+        test_probs
+    )
+
+    # 8. Lưu mô hình
+    with open(
+        MODEL_DIR / "naive_bayes.pkl", "wb"
+    ) as file:
+        pickle.dump(model, file)
+
+    with open(
+        MODEL_DIR / "tfidf_vectorizer.pkl", "wb"
+    ) as file:
+        pickle.dump(tfidf, file)
+
+    print("\nĐã lưu Naive Bayes và TF-IDF.")
+
+    # 9. Dự đoán thử
+    review = "Điện thoại đẹp nhưng pin rất yếu"
+
+    result = predict_review(
+        review, model, tfidf
+    )
+
+    print("\nBình luận:", review)
+
+    for name, probability in result.items():
+
+        print(f"{name}: {probability * 100:.2f}%")
+
+    predicted_labels = [
+        name for name, probability in result.items()
+        if probability >= 0.5
+    ]
+
+    print(
+        "Nhãn dự đoán:",
+        predicted_labels or ["Không có nhãn"]
+    )
 
 
-# =====================================================================
-# === THỬ NGHIỆM DỰ ĐOÁN VỚI CÂU REVIEW MỚI BẤT KỲ ===
-# =====================================================================
-def predict_review(text):
-    """Hàm nhập một câu review bất kỳ và in kết quả dự đoán."""
-    text_vec = tfidf.transform([str(text)])
-    pred_label = model.predict(text_vec)[0]
-    probs = model.predict_proba(text_vec)[0]
-    
-    print(f"\n[Test review]: \"{text}\"")
-    print(f"-> Dự đoán: {pred_label}")
-    print(f"-> Xác suất: Negative: {probs[0]*100:.1f}% | Neutral: {probs[1]*100:.1f}% | Positive: {probs[2]*100:.1f}%")
-
-# Test thử 3 câu mẫu
-predict_review("Máy xài rất tốt, pin khỏe, màn hình đẹp, nhân viên nhiệt tình")
-predict_review("Sản phẩm quá tệ, mới mua 2 ngày đã bị sập nguồn, giật lag")
-predict_review("Điện thoại dùng tạm được trong tầm giá, vân tay hơi chậm")
+if __name__ == "__main__":
+    main()

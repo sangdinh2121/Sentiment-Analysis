@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 from pyvi import ViTokenizer
 from sklearn.metrics import accuracy_score, classification_report
+from sklearn.metrics import precision_score, recall_score, f1_score
 
 import torch
 import torch.nn as nn
@@ -13,43 +14,48 @@ from torch.utils.data import TensorDataset, DataLoader
 from torch.nn.utils.rnn import pack_padded_sequence
 
 # 1. Đọc dữ liệu và mã hóa ba cảm xúc ở cấp bình luận
-SENTIMENTS = ("Positive", "Negative", "Neutral")
+from label_utils import SENTIMENTS, encode_labels
+from evaluate import (
+    evaluate_model,
+    plot_loss,
+    save_predictions
+)
 MAX_WORDS = 10000
 
 
 def read_split(path):
     frame = pd.read_csv(path, encoding="utf-8-sig", keep_default_na=False)
-    texts, targets = [], []
-    others_only = 0
-    for row in frame.itertuples(index=False):
-        # Một bình luận có thể vừa khen pin vừa chê camera.
-        # Các khía cạnh có cùng cảm xúc chỉ bật một vị trí trong vector đích.
-        tags = re.findall(r"\{([^{}]+)\}", row.label)
-        if not tags or not re.fullmatch(r"(?:\{[^{}]+\};?)+", row.label):
-            raise ValueError(f"{path.name}, index={row.index}: nhãn sai định dạng")
-        sentiments = set()
-        for tag in tags:
-            if tag == "OTHERS":
-                continue
-            aspect, sep, sentiment = tag.rpartition("#")
-            if not aspect or not sep or sentiment not in SENTIMENTS:
-                raise ValueError(f"{path.name}, index={row.index}: nhãn lạ {tag!r}")
-            sentiments.add(sentiment)
-        if not sentiments:
-            # Chỉ có OTHERS: giữ bình luận với vector đích [0, 0, 0].
-            others_only += 1
-        if not row.comment.strip():
-            raise ValueError(f"{path.name}, index={row.index}: thiếu bình luận")
-        texts.append(row.comment)
-        targets.append([int(name in sentiments) for name in SENTIMENTS])
+    texts = frame["comment"].tolist()
 
-    print(f"{path.name}: dùng {len(texts)}/{len(frame)} bình luận, "
-          f"trong đó có {others_only} dòng chỉ có OTHERS.")
-    return texts, np.asarray(targets, dtype=np.float32)
+    targets = encode_labels(
+        frame["label"]
+    ).astype(np.float32)
+
+    if any(not text.strip() for text in texts):
+        raise ValueError(
+            f"{path.name} có bình luận rỗng"
+        )
+    # Kiểm tra kích thước dữ liệu và nhãn
+    if len(texts) != len(targets):
+        raise ValueError(
+            f"{path.name}: số bình luận và số nhãn không khớp"
+        )
+
+    others_only = (
+            targets.sum(axis=1) == 0
+    ).sum()
+
+    print(
+        f"{path.name}: dùng "
+        f"{len(texts)}/{len(frame)} bình luận, "
+        f"trong đó có {others_only} dòng chỉ có OTHERS."
+    )
+
+    return texts, targets
 
 
 def tokenize_vi(text):
-    return ViTokenizer.tokenize(text).lower().split()
+    return text.lower().split()
 
 
 # 2. Chuyển chuỗi từ thành PyTorch Tensor và DataLoader
@@ -60,6 +66,133 @@ def make_loader(texts, targets, vocab, shuffle=False):
     padded = nn.utils.rnn.pad_sequence(sequences, batch_first=True, padding_value=0)
     dataset = TensorDataset(padded, lengths, torch.from_numpy(targets))
     return DataLoader(dataset, batch_size=64, shuffle=shuffle)
+
+# Tìm Threshold tối ưu riêng cho từng cảm xúc trên tập Dev
+def tune_thresholds(y_true, probabilities):
+
+    # Kiểm tra các ngưỡng từ 0.05 đến 0.95
+    threshold_range = np.arange(5, 96) / 100
+
+    best_thresholds = []
+
+    print("\n===== THRESHOLD TUNING =====")
+
+    for i, sentiment in enumerate(SENTIMENTS):
+
+        best_threshold = 0.5
+
+        # F1-score tại ngưỡng mặc định
+        baseline_predictions = (
+            probabilities[:, i] >= 0.5
+        ).astype(int)
+
+        baseline_f1 = f1_score(
+            y_true[:, i],
+            baseline_predictions,
+            zero_division=0
+        )
+
+        best_f1 = baseline_f1
+
+        # Duyệt qua từng Threshold
+        for threshold in threshold_range:
+
+            predictions = (
+                probabilities[:, i] >= threshold
+            ).astype(int)
+
+            score = f1_score(
+                y_true[:, i],
+                predictions,
+                zero_division=0
+            )
+
+            # Lưu Threshold có F1-score cao nhất
+            if score > best_f1:
+                best_f1 = score
+                best_threshold = threshold
+
+            # Nếu F1 bằng nhau, ưu tiên ngưỡng gần 0.5
+            elif np.isclose(score, best_f1):
+                if abs(threshold - 0.5) < abs(best_threshold - 0.5):
+                    best_threshold = threshold
+
+        best_thresholds.append(best_threshold)
+
+        print(f"\nCảm xúc: {sentiment}")
+        print(f"Threshold mặc định: 0.50")
+        print(f"Threshold tối ưu: {best_threshold:.2f}")
+        print(f"F1 trước tinh chỉnh: {baseline_f1:.4f}")
+        print(f"F1 sau tinh chỉnh: {best_f1:.4f}")
+        print(f"Mức cải thiện: {best_f1 - baseline_f1:+.4f}")
+
+    return np.asarray(best_thresholds)
+
+# So sánh Precision, Recall và F1 trước và sau tinh chỉnh
+def compare_thresholds(
+    y_true,
+    baseline_predictions,
+    tuned_predictions,
+    best_thresholds
+):
+
+    results = []
+
+    for i, sentiment in enumerate(SENTIMENTS):
+
+        true = y_true[:, i]
+        baseline = baseline_predictions[:, i]
+        tuned = tuned_predictions[:, i]
+
+        results.append({
+            "Sentiment": sentiment,
+            "Default Threshold": 0.5,
+            "Best Threshold": best_thresholds[i],
+
+            "Precision Before": precision_score(
+                true, baseline, zero_division=0
+            ),
+
+            "Precision After": precision_score(
+                true, tuned, zero_division=0
+            ),
+
+            "Recall Before": recall_score(
+                true, baseline, zero_division=0
+            ),
+
+            "Recall After": recall_score(
+                true, tuned, zero_division=0
+            ),
+
+            "F1 Before": f1_score(
+                true, baseline, zero_division=0
+            ),
+
+            "F1 After": f1_score(
+                true, tuned, zero_division=0
+            )
+        })
+
+    df = pd.DataFrame(results)
+
+    df["F1 Improvement"] = (
+        df["F1 After"] - df["F1 Before"]
+    )
+
+    print("\n===== THRESHOLD COMPARISON =====")
+    print(df.round(4).to_string(index=False))
+
+    result_dir = Path(__file__).resolve().parent / "results"
+    result_dir.mkdir(exist_ok=True)
+
+    df.to_csv(
+        result_dir / "LSTM_GRU_threshold_comparison.csv",
+        index=False,
+        encoding="utf-8-sig"
+    )
+
+    return df
 
 
 # 3. Xây dựng mô hình LSTM + GRU kết hợp
@@ -130,6 +263,9 @@ PATIENCE = 3
 best_val_loss = float("inf")
 best_weights = None
 patience_counter = 0
+# Lưu lịch sử huấn luyện
+train_losses = []
+val_losses = []
 
 # 5. Huấn luyện mô hình với Early Stopping
 
@@ -161,6 +297,8 @@ for epoch in range(EPOCHS):
             val_loss += loss.item() * inputs.size(0)
 
     val_loss /= len(dev_loader.dataset)
+    train_losses.append(train_loss)
+    val_losses.append(val_loss)
     print(f"Epoch {epoch + 1:02d}/{EPOCHS} | Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f}")
 
     # Early Stopping check
@@ -181,17 +319,137 @@ if best_weights is None:
 model.load_state_dict(best_weights)
 model.eval()
 
+# 6.1. Dự đoán xác suất trên tập Dev
+all_dev_probs = []
+
+with torch.no_grad():
+    for inputs, lengths, _ in dev_loader:
+
+        inputs = inputs.to(device)
+
+        logits = model(inputs, lengths)
+
+        probs = torch.sigmoid(logits)
+
+        all_dev_probs.append(
+            probs.cpu().numpy()
+        )
+
+dev_probabilities = np.vstack(all_dev_probs)
+
+# 6.2. Tìm Threshold tối ưu trên tập Dev
+best_thresholds = tune_thresholds(
+    y_dev,
+    dev_probabilities
+)
+
+print("\n===== BEST THRESHOLDS =====")
+
+for sentiment, threshold in zip(
+    SENTIMENTS, best_thresholds
+):
+    print(f"{sentiment}: {threshold:.2f}")
+
+# Tạo thư mục lưu mô hình
+model_dir = script_dir / "saved_models"
+
+model_dir.mkdir(exist_ok=True)
+
+# Lưu trọng số và cấu hình mô hình
+
+torch.save({
+    "model_state_dict": model.state_dict(),
+    "vocab": vocab,
+    "sentiments": list(SENTIMENTS),
+    "embed_dim": 128,
+    "hidden_dim": 128,
+    "dropout": 0.3,
+
+    # Lưu ngưỡng mặc định
+    "threshold": 0.5,
+
+    # Lưu ngưỡng tối ưu của từng cảm xúc
+    "thresholds": best_thresholds.tolist()
+
+}, model_dir / "best_hybrid_lstm_gru.pt")
+
+
+print("\nĐã lưu mô hình LSTM-GRU.")
+
+
+# 7. Dự đoán trên tập Test
 all_probs = []
+
 with torch.no_grad():
     for inputs, lengths, _ in test_loader:
         inputs = inputs.to(device)
+
         logits = model(inputs, lengths)
-        probs = torch.sigmoid(logits)  # Áp dụng Sigmoid thu được xác suất 0 -> 1
+
+        # Chuyển logits thành xác suất
+        probs = torch.sigmoid(logits)
+
         all_probs.append(probs.cpu().numpy())
 
 probabilities_hybrid = np.vstack(all_probs)
-predictions_hybrid = (probabilities_hybrid >= 0.5).astype(int)
 
-accuracy_hybrid = accuracy_score(y_test, predictions_hybrid)
-print(f"\nSubset Accuracy (Exact Match Ratio) - Hybrid PyTorch Model: {accuracy_hybrid:.4f}")
-print(classification_report(y_test, predictions_hybrid, target_names=SENTIMENTS, zero_division=0))
+# 8. Dự đoán trước và sau Threshold Tuning
+
+# Ngưỡng mặc định 0.5
+predictions_baseline = (
+    probabilities_hybrid >= 0.5
+).astype(int)
+
+# Ngưỡng tối ưu riêng cho từng cảm xúc
+predictions_tuned = (
+    probabilities_hybrid >= best_thresholds.reshape(1, -1)
+).astype(int)
+
+# 9. Đánh giá mô hình trước Threshold Tuning
+evaluate_model(
+    "LSTM_GRU",
+    y_test,
+    predictions_baseline
+)
+
+# Đánh giá mô hình sau Threshold Tuning
+evaluate_model(
+    "LSTM_GRU_Tuned",
+    y_test,
+    predictions_tuned
+)
+
+# 10. Lưu kết quả dự đoán trước Threshold Tuning
+save_predictions(
+    "LSTM_GRU",
+    test_texts,
+    y_test,
+    probabilities_hybrid
+)
+
+# Lưu kết quả dự đoán sau Threshold Tuning
+save_predictions(
+    "LSTM_GRU_Tuned",
+    test_texts,
+    y_test,
+    probabilities_hybrid,
+    thresholds=best_thresholds
+)
+
+# 11. So sánh kết quả trước và sau tinh chỉnh
+threshold_results = compare_thresholds(
+    y_test,
+    predictions_baseline,
+    predictions_tuned,
+    best_thresholds
+)
+
+# 12. Vẽ biểu đồ quá trình huấn luyện
+if train_losses and val_losses:
+    plot_loss(
+        "LSTM_GRU",
+        train_losses,
+        val_losses
+    )
+
+print("\nĐã hoàn thành đánh giá LSTM-GRU.")
