@@ -1,6 +1,6 @@
 
 # Chạy bằng: %run /content/Sentiment-Analysis/phoBert.py
-
+# Nhớ chạy preprocessing trước nha ae thiện lành , không thì không có data mà build đâu :D
 import importlib.util
 import subprocess
 import sys
