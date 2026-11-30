@@ -1,63 +1,41 @@
-""" Run: %run /content/Sentiment-Analysis/phoBert.py """
+
+# Chạy bằng: %run /content/Sentiment-Analysis/phoBert.py
 
 import importlib.util
 import subprocess
 import sys
-
-packages = {
-    "transformers": "transformers",
-    "sentencepiece": "sentencepiece",
-    "pandas": "pandas",
-    "numpy": "numpy",
-    "sklearn": "scikit-learn",
-    "pyvi": "pyvi",
-    "accelerate": "accelerate",
-    "datasets": "datasets",
-    "tqdm": "tqdm",
-}
-# check xem cai thu vien nay chua, neu thieu auto set = pip 
-missing = [
-    package
-    for module, package in packages.items()
-    if importlib.util.find_spec(module) is None
-]
-if missing:
-    subprocess.check_call([
-        sys.executable, "-m", "pip", "install", "-q", *missing
-    ])
-
-    
 from pathlib import Path
 import json
-import re
-import inspect
 
 import numpy as np
 import pandas as pd
 import torch
+
 from pyvi import ViTokenizer
-from sklearn.preprocessing import MultiLabelBinarizer
+from torch.utils.data import Dataset
 from sklearn.metrics import (
     accuracy_score,
     classification_report,
     f1_score,
     precision_score,
-    recall_score,
+    recall_score
 )
-from torch.utils.data import Dataset
+
 from transformers import (
-    AutoModelForSequenceClassification,
     AutoTokenizer,
-    EarlyStoppingCallback,
+    AutoModelForSequenceClassification,
     Trainer,
     TrainingArguments,
+    EarlyStoppingCallback
 )
 
 
-# Configuration
+# CẤU HÌNH 
+
 PROJECT_PATH = Path(__file__).resolve().parent
 DATA_PATH = PROJECT_PATH / "data" / "processed"
 MODEL_NAME = "vinai/phobert-base"
+
 MODEL_OUTPUT_PATH = PROJECT_PATH / "phobert_model"
 TRAIN_OUTPUT_PATH = PROJECT_PATH / "outputs"
 
@@ -65,130 +43,120 @@ MAX_LENGTH = 256
 BATCH_SIZE = 16
 EPOCHS = 8
 LEARNING_RATE = 2e-5
-WEIGHT_DECAY = 0.01
-WARMUP_STEPS = 100
 SEED = 42
-MIN_POSITIVES_FOR_TUNING = 5
+
+LABEL_COLUMNS = ["Positive", "Negative", "Neutral"]
+
+# Các mức threshold dùng để thử nghiệm trên tập Dev
 THRESHOLD_CANDIDATES = np.arange(0.10, 0.901, 0.025)
 
 
-# Data loading + validation : dùng để lấy các mẫu trong dấu {}
-def extract_labels(label_text):
-    """Extract labels enclosed in braces from a CSV label cell."""
-    if pd.isna(label_text):
-        return []
-    return re.findall(r"\{([^{}]+)\}", str(label_text))
+# ĐỌC DỮ LIỆU 
 
-# hàm này đọc train test dev
 def load_data():
-    """Load train/dev/test CSVs and validate their expected columns."""
-    paths = {
-        "train": DATA_PATH / "Train.csv",
-        "dev": DATA_PATH / "Dev.csv",
-        "test": DATA_PATH / "Test.csv",
-    }
+    """Đọc 3 tập dữ liệu và kiểm tra các cột cần thiết."""
+
     data = {}
 
-    for split, path in paths.items():
+    for split in ["Train", "Dev", "Test"]:
+        path = DATA_PATH / f"{split}.csv"
+
         if not path.exists():
-            raise FileNotFoundError(
-                f"Không tìm thấy file {path}. "
-                "Hãy kiểm tra cấu trúc data/processed trong repository."
-            )
+            raise FileNotFoundError(f"Không tìm thấy file: {path}")
 
         df = pd.read_csv(path)
-        missing_columns = {"comment", "label"} - set(df.columns)
-        if missing_columns:
-            raise ValueError(
-                f"{path.name} thiếu cột bắt buộc: {sorted(missing_columns)}"
-            )
-        if df["label"].isna().any():
-            raise ValueError(f"{path.name} có nhãn bị rỗng.")
+
+        required_columns = {"comment", *LABEL_COLUMNS}
+        missing = required_columns - set(df.columns)
+
+        if missing:
+            raise ValueError(f"{split}.csv thiếu các cột: {missing}")
+
+        # Kiểm tra nhãn chỉ chứa 0 và 1
+        for label in LABEL_COLUMNS:
+            df[label] = pd.to_numeric(df[label], errors="coerce")
+
+            if df[label].isna().any() or not df[label].isin([0, 1]).all():
+                raise ValueError(f"Dữ liệu nhãn {label} không hợp lệ.")
+
         data[split] = df
 
-    return data["train"], data["dev"], data["test"]
+    return data["Train"], data["Dev"], data["Test"]
 
-# lấy list cột label của train dev test rồi check để train không có nhãn chưa biết
+
 def prepare_labels(train_df, dev_df, test_df):
-    """Fit label binarizer on Train only and validate Dev/Test labels."""
-    y_train_list = train_df["label"].apply(extract_labels).tolist()
-    y_dev_list = dev_df["label"].apply(extract_labels).tolist()
-    y_test_list = test_df["label"].apply(extract_labels).tolist()
+    """Chuyển các nhãn thành dạng multi-label."""
 
-    if any(not labels for labels in y_train_list):
-        raise ValueError("Train có bình luận không có nhãn hợp lệ.")
+    y_train = train_df[LABEL_COLUMNS].to_numpy(dtype=np.float32)
+    y_dev = dev_df[LABEL_COLUMNS].to_numpy(dtype=np.float32)
+    y_test = test_df[LABEL_COLUMNS].to_numpy(dtype=np.float32)
 
-    train_classes = {label for labels in y_train_list for label in labels}
-    dev_classes = {label for labels in y_dev_list for label in labels}
-    test_classes = {label for labels in y_test_list for label in labels}
+    print("\n===== THỐNG KÊ DỮ LIỆU =====")
 
-    unseen_dev = sorted(dev_classes - train_classes)
-    unseen_test = sorted(test_classes - train_classes)
-    if unseen_dev or unseen_test:
-        raise ValueError(
-            "Có nhãn trong Dev/Test chưa xuất hiện trong Train. "
-            f"Dev: {unseen_dev}; Test: {unseen_test}. "
-            "Cần kiểm tra lại cách chia dữ liệu trước khi huấn luyện."
-        )
+    for name, df, labels in [
+        ("Train", train_df, y_train),
+        ("Dev", dev_df, y_dev),
+        ("Test", test_df, y_test)
+    ]:
+        print(f"\n{name}: {len(df):,} mẫu")
 
-    mlb = MultiLabelBinarizer()
-    y_train = mlb.fit_transform(y_train_list)
-    y_dev = mlb.transform(y_dev_list)
-    y_test = mlb.transform(y_test_list)
+        for i, label in enumerate(LABEL_COLUMNS):
+            print(f"{label}: {int(labels[:, i].sum()):,}")
 
-    print("===== THỐNG KÊ DỮ LIỆU =====")
-    print(f"Train: {len(train_df):,} mẫu")
-    print(f"Dev:   {len(dev_df):,} mẫu")
-    print(f"Test:  {len(test_df):,} mẫu")
-    print(f"Số nhãn: {len(mlb.classes_)}")
-    print("Nhãn:", list(mlb.classes_))
-    print("Comment rỗng - Train:", train_df["comment"].isna().sum())
-
-    return mlb, y_train, y_dev, y_test
+    return y_train, y_dev, y_test
 
 
- 
-# Dataset + preprocessing
+# TIỀN XỬ LÝ
 
 class PhoBERTDataset(Dataset):
-    """Tokenize each example on demand to avoid storing all tensors in RAM."""
 
-    def __init__(self, texts, labels, tokenizer, max_length=256):
-        self.texts = ["" if pd.isna(text) else str(text) for text in texts]
+    def __init__(self, texts, labels, tokenizer):
+        self.texts = [
+            "" if pd.isna(text) else str(text)
+            for text in texts
+        ]
         self.labels = torch.tensor(labels, dtype=torch.float32)
         self.tokenizer = tokenizer
-        self.max_length = max_length
 
     def __len__(self):
         return len(self.labels)
 
     def __getitem__(self, idx):
+        # Tách từ tiếng Việt trước khi đưa vào PhoBERT
         text = ViTokenizer.tokenize(self.texts[idx])
+
         encoded = self.tokenizer(
             text,
+            max_length=MAX_LENGTH,
             truncation=True,
-            max_length=self.max_length,
             padding="max_length",
-            return_tensors="pt",
+            return_tensors="pt"
         )
-        item = {key: value.squeeze(0) for key, value in encoded.items()}
+
+        item = {
+            key: value.squeeze(0)
+            for key, value in encoded.items()
+        }
+
         item["labels"] = self.labels[idx]
+
         return item
 
 
+# ĐÁNH GIÁ MÔ HÌNH 
 
-# Metrics + threshold optimization
-
-# hàm này chuyển logits = 0;1
 def sigmoid_np(logits):
-    """Numerically stable enough sigmoid for model logits."""
-    logits = np.clip(np.asarray(logits), -50, 50)
-    return 1.0 / (1.0 + np.exp(-logits))
+    """Chuyển logits thành xác suất trong khoảng 0 đến 1."""
 
-#predict > 0.5 =1 else = 0
+    logits = np.clip(logits, -50, 50)
+    return 1 / (1 + np.exp(-logits))
+
+
 def compute_metrics(eval_pred):
-    """Trainer metrics at the default 0.5 threshold."""
+    """Tính các chỉ số đánh giá trong quá trình huấn luyện."""
+
     logits, labels = eval_pred
+
     if isinstance(logits, tuple):
         logits = logits[0]
 
@@ -208,121 +176,135 @@ def compute_metrics(eval_pred):
         "f1_macro": f1_score(
             labels, predictions, average="macro", zero_division=0
         ),
-        "subset_accuracy": accuracy_score(labels, predictions),
+        "subset_accuracy": accuracy_score(labels, predictions)
     }
 
 
-def optimize_thresholds(dev_probs, y_dev, classes):
-    """Choose a per-label threshold using Dev only."""
-    thresholds = np.full(y_dev.shape[1], 0.5, dtype=float)
+def optimize_thresholds(dev_probs, y_dev):
+    """Tìm threshold tốt nhất cho từng nhãn dựa trên tập Dev."""
 
-    for j, label in enumerate(classes):
-        positives = int(y_dev[:, j].sum())
-        if positives < MIN_POSITIVES_FOR_TUNING:
-            continue
+    thresholds = []
+
+    for i, label in enumerate(LABEL_COLUMNS):
 
         best_threshold = 0.5
-        best_f1 = -1.0
+        best_f1 = -1
+
+        # Nếu số mẫu dương quá ít thì giữ threshold mặc định
+        if y_dev[:, i].sum() < 5:
+            thresholds.append(best_threshold)
+            continue
+
         for threshold in THRESHOLD_CANDIDATES:
-            predictions = (dev_probs[:, j] >= threshold).astype(int)
-            score = f1_score(y_dev[:, j], predictions, zero_division=0)
+
+            predictions = (dev_probs[:, i] >= threshold).astype(int)
+
+            score = f1_score(
+                y_dev[:, i],
+                predictions,
+                zero_division=0
+            )
+
             if score > best_f1:
                 best_f1 = score
-                best_threshold = float(threshold)
+                best_threshold = threshold
 
-        thresholds[j] = best_threshold
+        thresholds.append(float(best_threshold))
 
-    return thresholds
+        print(
+            f"{label}: threshold = {best_threshold:.3f}, "
+            f"Dev F1 = {best_f1:.4f}"
+        )
+
+    return np.array(thresholds)
 
 
 def print_metrics(title, y_true, y_pred):
+    """In các chỉ số đánh giá trên tập dữ liệu."""
+
     print(f"\n===== {title} =====")
-    print(
-        "Precision Micro:",
-        f"{precision_score(y_true, y_pred, average='micro', zero_division=0):.4f}",
-    )
-    print(
-        "Recall Micro:   ",
-        f"{recall_score(y_true, y_pred, average='micro', zero_division=0):.4f}",
-    )
-    print(
-        "F1 Micro:       ",
-        f"{f1_score(y_true, y_pred, average='micro', zero_division=0):.4f}",
-    )
-    print(
-        "F1 Macro:       ",
-        f"{f1_score(y_true, y_pred, average='macro', zero_division=0):.4f}",
-    )
-    print(f"Subset Accuracy: {accuracy_score(y_true, y_pred):.4f}")
+
+    print("Precision Micro:",
+          f"{precision_score(y_true, y_pred, average='micro', zero_division=0):.4f}")
+
+    print("Recall Micro:   ",
+          f"{recall_score(y_true, y_pred, average='micro', zero_division=0):.4f}")
+
+    print("F1 Micro:       ",
+          f"{f1_score(y_true, y_pred, average='micro', zero_division=0):.4f}")
+
+    print("F1 Macro:       ",
+          f"{f1_score(y_true, y_pred, average='macro', zero_division=0):.4f}")
+
+    print("Subset Accuracy:",
+          f"{accuracy_score(y_true, y_pred):.4f}")
 
 
-
-# Main training pipeline
-
+# HUẤN LUYỆN 
 
 def main():
+
     print("PyTorch:", torch.__version__)
-    print("CUDA available:", torch.cuda.is_available())
+    print("CUDA:", torch.cuda.is_available())
+
     if torch.cuda.is_available():
         print("GPU:", torch.cuda.get_device_name(0))
-    else:
-        print("Chưa bật GPU; huấn luyện chậm.")
 
+    # Đọc dữ liệu
     train_df, dev_df, test_df = load_data()
-    mlb, y_train, y_dev, y_test = prepare_labels(train_df, dev_df, test_df)
 
-    label2id = {label: i for i, label in enumerate(mlb.classes_)}
-    id2label = {i: label for label, i in label2id.items()}
+    y_train, y_dev, y_test = prepare_labels(
+        train_df, dev_df, test_df
+    )
 
-    print("\nĐang tải tokenizer và PhoBERT")
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, use_fast=False)
+    # Khởi tạo tokenizer và mô hình PhoBERT
+    tokenizer = AutoTokenizer.from_pretrained(
+        MODEL_NAME,
+        use_fast=False
+    )
+
     model = AutoModelForSequenceClassification.from_pretrained(
         MODEL_NAME,
-        num_labels=len(mlb.classes_),
+        num_labels=len(LABEL_COLUMNS),
         problem_type="multi_label_classification",
-        id2label=id2label,
-        label2id=label2id,
+        id2label={i: label for i, label in enumerate(LABEL_COLUMNS)},
+        label2id={label: i for i, label in enumerate(LABEL_COLUMNS)}
     )
 
+    # Chuẩn bị dữ liệu cho mô hình
     train_dataset = PhoBERTDataset(
-        train_df["comment"].tolist(), y_train, tokenizer, MAX_LENGTH
+        train_df["comment"], y_train, tokenizer
     )
+
     dev_dataset = PhoBERTDataset(
-        dev_df["comment"].tolist(), y_dev, tokenizer, MAX_LENGTH
+        dev_df["comment"], y_dev, tokenizer
     )
+
     test_dataset = PhoBERTDataset(
-        test_df["comment"].tolist(), y_test, tokenizer, MAX_LENGTH
+        test_df["comment"], y_test, tokenizer
     )
 
-    # Transformers changed evaluation_strategy to eval_strategy in newer versions.
-    training_args_params = inspect.signature(TrainingArguments.__init__).parameters
-    eval_key = (
-        "eval_strategy"
-        if "eval_strategy" in training_args_params
-        else "evaluation_strategy"
+    # Cấu hình quá trình huấn luyện
+    training_args = TrainingArguments(
+        output_dir=str(TRAIN_OUTPUT_PATH),
+        num_train_epochs=EPOCHS,
+        per_device_train_batch_size=BATCH_SIZE,
+        per_device_eval_batch_size=BATCH_SIZE,
+        learning_rate=LEARNING_RATE,
+        weight_decay=0.01,
+        warmup_steps=100,
+        eval_strategy="epoch",
+        save_strategy="epoch",
+        load_best_model_at_end=True,
+        metric_for_best_model="f1_macro",
+        greater_is_better=True,
+        logging_steps=50,
+        save_total_limit=2,
+        fp16=torch.cuda.is_available(),
+        report_to="none",
+        seed=SEED,
+        data_seed=SEED
     )
-
-    training_config = {
-        "output_dir": str(TRAIN_OUTPUT_PATH),
-        "num_train_epochs": EPOCHS,
-        "per_device_train_batch_size": BATCH_SIZE,
-        "per_device_eval_batch_size": BATCH_SIZE,
-        "learning_rate": LEARNING_RATE,
-        "weight_decay": WEIGHT_DECAY,
-        "warmup_steps": WARMUP_STEPS,
-        "save_strategy": "epoch",
-        "load_best_model_at_end": True,
-        "metric_for_best_model": "f1_macro",
-        "greater_is_better": True,
-        "logging_steps": 50,
-        "save_total_limit": 2,
-        "fp16": torch.cuda.is_available(),
-        "report_to": "none",
-        "seed": SEED,
-        "data_seed": SEED,
-    }
-    training_config[eval_key] = "epoch"
-    training_args = TrainingArguments(**training_config)
 
     trainer = Trainer(
         model=model,
@@ -330,66 +312,89 @@ def main():
         train_dataset=train_dataset,
         eval_dataset=dev_dataset,
         compute_metrics=compute_metrics,
-        callbacks=[EarlyStoppingCallback(early_stopping_patience=2)],
+        callbacks=[
+            EarlyStoppingCallback(early_stopping_patience=2)
+        ]
     )
 
+    # Bắt đầu fine-tuning
     print("\n===== BẮT ĐẦU HUẤN LUYỆN =====")
     trainer.train()
 
+    # Lưu mô hình và tokenizer
     MODEL_OUTPUT_PATH.mkdir(parents=True, exist_ok=True)
+
     trainer.save_model(str(MODEL_OUTPUT_PATH))
     tokenizer.save_pretrained(str(MODEL_OUTPUT_PATH))
-    print("Đã lưu mô hình tại:", MODEL_OUTPUT_PATH)
 
-    
+    print("\nĐã lưu mô hình:", MODEL_OUTPUT_PATH)
+
+    # Dự đoán trên Dev và Test
     dev_output = trainer.predict(dev_dataset)
     test_output = trainer.predict(test_dataset)
 
-    dev_probs = sigmoid_np(
-        dev_output.predictions[0]
-        if isinstance(dev_output.predictions, tuple)
-        else dev_output.predictions
-    )
-    test_logits = (
-        test_output.predictions[0]
-        if isinstance(test_output.predictions, tuple)
-        else test_output.predictions
-    )
+    dev_logits = dev_output.predictions
+    test_logits = test_output.predictions
+
+    if isinstance(dev_logits, tuple):
+        dev_logits = dev_logits[0]
+
+    if isinstance(test_logits, tuple):
+        test_logits = test_logits[0]
+
+    dev_probs = sigmoid_np(dev_logits)
     test_probs = sigmoid_np(test_logits)
 
-    y_dev_true = np.asarray(y_dev).astype(int)
-    y_test_true = np.asarray(y_test).astype(int)
+    y_dev = y_dev.astype(int)
+    y_test = y_test.astype(int)
 
-    thresholds = optimize_thresholds(dev_probs, y_dev_true, mlb.classes_)
+    # Tối ưu threshold trên Dev
+    print("\n===== TỐI ƯU THRESHOLD =====")
+
+    thresholds = optimize_thresholds(dev_probs, y_dev)
+
+    # So sánh hai cách dự đoán
     baseline_predictions = (test_probs >= 0.5).astype(int)
-    tuned_predictions = (test_probs >= thresholds.reshape(1, -1)).astype(int)
 
-    print_metrics("TEST - ngưỡng mặc định 0.5", y_test_true, baseline_predictions)
-    print_metrics("TEST - ngưỡng tối ưu trên Dev", y_test_true, tuned_predictions)
+    tuned_predictions = (
+        test_probs >= thresholds.reshape(1, -1)
+    ).astype(int)
 
-    print("\n===== BÁO CÁO THEO TỪNG NHÃN =====")
-    print(
-        classification_report(
-            y_test_true,
-            tuned_predictions,
-            target_names=mlb.classes_,
-            zero_division=0,
-            digits=4,
-        )
+    print_metrics(
+        "TEST - Threshold mặc định 0.5",
+        y_test,
+        baseline_predictions
     )
 
+    print_metrics(
+        "TEST - Threshold tối ưu trên Dev",
+        y_test,
+        tuned_predictions
+    )
+
+    # Báo cáo kết quả theo từng nhãn
+    print("\n===== BÁO CÁO THEO TỪNG NHÃN =====")
+
+    print(classification_report(
+        y_test,
+        tuned_predictions,
+        target_names=LABEL_COLUMNS,
+        zero_division=0,
+        digits=4
+    ))
+
+    # Lưu threshold để sử dụng khi dự đoán dữ liệu mới
     thresholds_path = MODEL_OUTPUT_PATH / "thresholds.json"
-    with thresholds_path.open("w", encoding="utf-8") as file:
+
+    with open(thresholds_path, "w", encoding="utf-8") as f:
         json.dump(
-            {
-                label: float(threshold)
-                for label, threshold in zip(mlb.classes_, thresholds)
-            },
-            file,
+            dict(zip(LABEL_COLUMNS, thresholds.tolist())),
+            f,
             ensure_ascii=False,
-            indent=2,
+            indent=4
         )
-    print("Đã lưu ngưỡng tại:", thresholds_path)
+
+    print("Đã lưu threshold:", thresholds_path)
 
 
 if __name__ == "__main__":
